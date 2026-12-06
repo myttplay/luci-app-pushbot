@@ -1,0 +1,123 @@
+name: Build PushBot for iStoreOS 25.12
+
+on:
+  workflow_dispatch:
+    inputs:
+      istore_branch:
+        description: 'iStoreOS source branch'
+        required: true
+        default: 'istoreos-25.12'
+        type: string
+      create_release:
+        description: 'Create GitHub Release (true/false)'
+        required: false
+        default: 'false'
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  TZ: Asia/Shanghai
+  PLUGIN_NAME: luci-app-pushbot
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 512
+          swap-size-mb: 2048
+          overprovision-lvm: 'true'
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt -qq update -y
+          sudo -E apt -qq install $(curl -fsSL https://raw.githubusercontent.com/zouyq/openwrt-build-action/main/dep/ubuntu-24.04) -y
+          sudo -E apt -qq install gettext jq -y
+          sudo timedatectl set-timezone "$TZ"
+
+      # 关键点：用 iStoreOS 25.12 的源码编译，而不是 vanilla OpenWrt 25.12。
+      # 这样 ucode 编译器版本与你的固件一致，产物字节码为 v1，避免
+      # "Bytecode version mismatch, got 0x02, expected 0x01"。
+      - name: Clone iStoreOS source
+        run: |
+          git clone --depth 1 -b "${{ inputs.istore_branch }}" https://github.com/istoreos/istoreos.git openwrt
+
+      - name: Update and install feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      #  workflows 放在哪个仓库，就编译哪个仓库的 pushbot 源码。
+      - name: Install PushBot source
+        run: |
+          cd openwrt
+          rm -rf "package/${{ env.PLUGIN_NAME }}"
+          git clone https://github.com/${{ github.repository }}.git "package/${{ env.PLUGIN_NAME }}"
+
+      # pushbot 是 LUCI_PKGARCH:=all，目标平台不影响 ucode 字节码版本；
+      # 用 x86_64 generic 只为快速得到 host 工具链和 all-arch 包。
+      - name: Configure build
+        run: |
+          cd openwrt
+          rm -f .config
+          echo CONFIG_TARGET_x86=y >> .config
+          echo CONFIG_TARGET_x86_64=y >> .config
+          echo CONFIG_TARGET_x86_64_DEVICE_generic=y >> .config
+          echo CONFIG_PACKAGE_luci-app-pushbot=y >> .config
+          echo CONFIG_PACKAGE_luci-i18n-pushbot-zh-cn=y >> .config
+          echo CONFIG_LUCI_LANG_zh_Hans=y >> .config
+          echo CONFIG_SIGN_EACH_PACKAGE=n >> .config
+          make defconfig
+
+      - name: Download sources
+        run: |
+          cd openwrt
+          make download -j8
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Build packages
+        run: |
+          cd openwrt
+          echo "threads: $(nproc)"
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect packages
+        run: |
+          mkdir -p pkgs
+          find openwrt/bin/packages -type f \( -name 'luci-app-pushbot*.apk' -o -name 'luci-i18n-pushbot*.apk' \) -exec cp {} pkgs/ \;
+          ls -lh pkgs/
+          test -n "$(find pkgs -name 'luci-app-pushbot*.apk' -print -quit)"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pushbot-istoreos-25.12
+          path: pkgs/
+
+      - name: Create release
+        if: inputs.create_release == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          MF="openwrt/package/${{ env.PLUGIN_NAME }}/Makefile"
+          VER=$(grep '^PKG_VERSION' "$MF" | head -n1 | cut -d= -f2)
+          REL=$(grep '^PKG_RELEASE' "$MF" | head -n1 | cut -d= -f2)
+          TAG="istoreos-25.12-pushbot-${VER}-r${REL}"
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "$TAG" \
+            --notes "Built from iStoreOS ${{ inputs.istore_branch }} source. Install on the router with: apk add --allow-untrusted <file.apk>" \
+            pkgs/*
+            
